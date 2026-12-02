@@ -1,0 +1,23 @@
+{
+  "transport": "libp2p",
+  "processes": 2,
+  "joined": "after height 2, the losing head",
+  "mid_height": 2,
+  "mid_head": "cfa938b2b14b3af798ab0d5e93e85b6b4b679edb7a6949702877ef32fd94fbe1",
+  "mid_root": "b2d800e85f7a1b835b9f0156cf31aa597efe409d3590e28ec8b176656cfba9df",
+  "losing_holding": "2fc1168c97793f6d",
+  "losing_pay": 60,
+  "final_height": 3,
+  "final_head": "fbde98c6475d3004b97cf2d21e39dfcc2f054c285314489d7912a5415456bd2a",
+  "book_root": "783bd2ac6840faa580824a1651b1d93e86b00d7ce88c8d3e38663f36ac7501b6",
+  "peer_book_root": "783bd2ac6840faa580824a1651b1d93e86b00d7ce88c8d3e38663f36ac7501b6",
+  "clean_replay_root": "783bd2ac6840faa580824a1651b1d93e86b00d7ce88c8d3e38663f36ac7501b6",
+  "losing_holding_absent_on_both": true,
+  "balances": {
+    "owner": 996,
+    "payer": 3992,
+    "proposer": 12
+  },
+  "header_check": "genesis consensus rule o6 = i10 on the live interpreter",
+  "clauses": "pinned Tau module"
+}

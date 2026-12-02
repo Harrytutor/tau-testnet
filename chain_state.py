@@ -1335,7 +1335,13 @@ def _rebuild_state_from_blockchain_internal(start_block=0, path_hashes=None):
                     return RebuildResult(ok=False, stopped_at_block=block_number,
                                          reason="header verification failed")
             elif tau_manager.tau_ready.is_set():
-                if not engine.verify_block_header(active_view, block, {"proof_ok": True}):
+                if block_number == 0:
+                    # Genesis carries no consensus proof; it is anchored by identity.
+                    if block.block_hash != db.get_genesis_hash():
+                        print("[ERROR][chain_state] Block #0 is not the genesis block. Aborting rebuild!")
+                        return RebuildResult(ok=False, stopped_at_block=0,
+                                             reason="block 0 does not match the genesis hash")
+                elif not engine.verify_block_header(active_view, block, {"proof_ok": True}):
                     print(f"[ERROR][chain_state] Block #{block_number} verification failed. Aborting rebuild!")
                     return RebuildResult(ok=False, stopped_at_block=block_number,
                                          reason="header verification failed")

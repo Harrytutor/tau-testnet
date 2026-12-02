@@ -1,5 +1,6 @@
 """Payment ABI through consensus.engine.apply_block, including o5, fees,
-the queue, a restart from disk, and a two-database reorg."""
+the queue, a restart from disk, a stored-tree reorg, and a two-process
+sync over the node's libp2p layer."""
 
 import os
 import subprocess
@@ -487,6 +488,176 @@ def test_reorg_to_replays_the_heavier_branch_and_drops_the_losing_holding(tmp_pa
         if getattr(db, "_db_conn", None) is not None:
             db._db_conn.close()
             db._db_conn = None
+
+
+def test_two_processes_sync_the_reorg_over_the_network(tmp_path):
+    """Node A mines the fork. Node B, started from genesis after A is at the
+    losing head, catches up over libp2p and then follows the heavier branch.
+    B's head and payment-book root match A's, and A's root matches a replay."""
+    import json
+    import socket
+    import threading
+    import time
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(repo, "tests", "payment_network_node.py")
+    genesis = os.path.join(repo, "networks", "tau-testnet-v2", "genesis.json")
+
+    def free_port():
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        return port
+
+    class Node:
+        def __init__(self, name, listen, rpc, bootstrap):
+            work = tmp_path / name
+            work.mkdir()
+            env = dict(os.environ)
+            env.update({
+                "PYTHONPATH": NATIVE + os.pathsep + repo + os.pathsep + env.get("PYTHONPATH", ""),
+                "TAU_MODULE_DIR": NATIVE,
+                "TAU_ENV": "test",
+                "TAU_FORCE_TEST": "0",
+                "TAU_DB_PATH": str(work / "node.db"),
+                "TAU_HEAD_REANNOUNCE_INTERVAL": "2",
+                "GENESIS": genesis,
+                "NODE_LISTEN": listen,
+                "NODE_RPC_PORT": str(rpc),
+                "NODE_BOOTSTRAP": json.dumps(bootstrap),
+                "PYTHONUNBUFFERED": "1",
+            })
+            self.name = name
+            self._stderr = open(work / "stderr.log", "w+")
+            self.proc = subprocess.Popen(
+                [sys.executable, script, name], cwd=repo, env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=self._stderr, text=True,
+            )
+            self.events = []
+            self._reader = threading.Thread(target=self._read, daemon=True)
+            self._reader.start()
+
+        def _read(self):
+            for line in self.proc.stdout:
+                try:
+                    self.events.append(json.loads(line))
+                except ValueError:
+                    pass
+
+        def wait_for(self, predicate, what, timeout=180.0):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                for event in list(self.events):
+                    if predicate(event):
+                        return event
+                if any(event.get("event") == "error" for event in self.events):
+                    break
+                if self.proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self._stderr.seek(0)
+            pytest.fail(
+                f"node {self.name}: no {what} (exit={self.proc.poll()})\n"
+                f"events={self.events[-8:]}\nstderr tail:\n{self._stderr.read()[-4000:]}"
+            )
+
+        def send(self, command):
+            self.proc.stdin.write(command + "\n")
+            self.proc.stdin.flush()
+
+        def stop(self):
+            if self.proc.poll() is None:
+                try:
+                    self.send("stop")
+                except Exception:
+                    pass
+                self.proc.kill()
+            self.proc.wait(timeout=10)
+            self._reader.join(timeout=5)
+            self.proc.stdout.close()
+            self._stderr.close()
+
+    port_a, port_b = free_port(), free_port()
+    rpc_a, rpc_b = free_port(), free_port()
+    node_a = Node("a", f"/ip4/127.0.0.1/tcp/{port_a}", rpc_a, [])
+    node_b = None
+    try:
+        listening = node_a.wait_for(lambda event: event.get("event") == "listening", "listening")
+        node_a.send("mid")
+        mid = node_a.wait_for(
+            lambda event: event.get("event") == "status" and event.get("phase") == "mid",
+            "mid status",
+        )
+        assert mid["height"] == 2, mid
+        assert mid["lose_holding"] in mid["holdings"], mid
+        assert mid["holdings"][mid["lose_holding"]]["pay"] == 60
+
+        node_b = Node("b", f"/ip4/127.0.0.1/tcp/{port_b}", rpc_b, [{
+            "peer_id": listening["peer_id"],
+            "addrs": listening["addrs"],
+        }])
+        caught = node_b.wait_for(
+            lambda event: event.get("event") == "status" and event.get("head") == mid["head"],
+            "sync to the losing head",
+        )
+        assert caught["root"] == mid["root"], (caught, mid)
+        assert caught["lose_holding"] in caught["holdings"]
+
+        node_a.send("reorg")
+        final = node_a.wait_for(
+            lambda event: event.get("event") == "status" and event.get("phase") == "reorg",
+            "reorg status",
+        )
+        assert final["height"] == 3, final
+        assert final["lose_holding"] not in final["holdings"], final
+        assert final["win_holding"] not in final["holdings"], final
+        assert final["head"] != mid["head"]
+
+        synced = node_b.wait_for(
+            lambda event: (
+                event.get("event") == "status"
+                and event.get("head") == final["head"]
+                and event.get("root") == final["root"]
+            ),
+            "sync to the winning head",
+        )
+        assert synced["lose_holding"] not in synced["holdings"]
+
+        node_a.send("replay")
+        replay = node_a.wait_for(lambda event: event.get("event") == "replay", "replay")
+        assert replay["ok"], replay
+        assert replay["before"] == replay["after"] == final["root"]
+        assert replay["lose_present"] is False
+
+        evidence = os.path.join(repo, "evidence", "bounty01_rev2", "network_sync.json")
+        if os.environ.get("TAU_RECORD_EVIDENCE") == "1":
+            with open(evidence, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "transport": "libp2p",
+                    "processes": 2,
+                    "joined": "after height 2, the losing head",
+                    "mid_height": mid["height"],
+                    "mid_head": mid["head"],
+                    "mid_root": mid["root"],
+                    "losing_holding": mid["lose_holding"],
+                    "losing_pay": 60,
+                    "final_height": final["height"],
+                    "final_head": final["head"],
+                    "book_root": final["root"],
+                    "peer_book_root": synced["root"],
+                    "clean_replay_root": replay["after"],
+                    "losing_holding_absent_on_both": True,
+                    "balances": final["balances"],
+                    "header_check": "genesis consensus rule o6 = i10 on the live interpreter",
+                    "clauses": "pinned Tau module",
+                }, fh, indent=2)
+                fh.write("\n")
+    finally:
+        if node_b is not None:
+            node_b.stop()
+        node_a.stop()
 
 
 def replay_winning():

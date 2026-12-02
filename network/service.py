@@ -1278,11 +1278,29 @@ class NetworkService:
                 limit = 2000
             limit = max(1, min(limit, 2000))
 
-            # Find the first locator hash we recognize and start after it.
+            # A locator is tip-first. The first hash this node has stored is a
+            # start only when that block is on the canonical chain. A peer
+            # sitting on a losing fork names that fork's tip first; starting
+            # one height past it would skip the winning branch and return a
+            # descendant whose parent the peer does not have.
+            canonical = None
+            try:
+                tip = db.get_canonical_head()
+                tip_hash = str(tip.get("block_hash")) if isinstance(tip, dict) else ""
+                if tip_hash:
+                    canonical = set(db.get_chain_path(tip_hash, self._genesis_hash))
+                    canonical.add(self._genesis_hash)
+                    canonical.add(tip_hash)
+            except Exception:
+                canonical = None
+
             start_block = 0
             for h in locator:
+                h = str(h)
+                if canonical is not None and h not in canonical:
+                    continue
                 try:
-                    blk = db.get_block_by_hash(str(h))
+                    blk = db.get_block_by_hash(h)
                 except Exception:
                     blk = None
                 if blk and isinstance(blk, dict) and blk.get("header"):
