@@ -235,7 +235,7 @@ def _escrow_total(lm) -> int:
     if payments is not None:
         total += payments.escrow_total()
     abi = getattr(lm, "payment_abi", None)
-    if abi is not None:
+    if type(abi).__name__ == "Book":
         total += abi.escrow_total()
     return total
 
@@ -3236,8 +3236,10 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
                 if route_events:
                     tx_receipt["receive_routes"] = route_events
+            abi_book = getattr(lifecycle_mgr, "payment_abi", None)
             if (accepted_in_block and not hard_reject and routable_credits
-                    and tx_type == "user_tx"):
+                    and tx_type == "user_tx"
+                    and type(abi_book).__name__ == "Book"):
                 from .payment_abi import apply_arrivals
                 ok, detail = apply_arrivals(
                     lifecycle_mgr, routable_credits,

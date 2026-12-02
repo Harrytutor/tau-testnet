@@ -479,7 +479,7 @@ def _return_holding(book: Book, holding: Holding, staged_or_bal: dict, read=None
 
 def sweep_clock(lm, balances: dict, ts: int, proposer: str) -> List[dict]:
     book = getattr(lm, "payment_abi", None)
-    if book is None:
+    if not isinstance(book, Book):
         return []
     due = [h for h in book.holdings.values() if 0 < h.wake <= int(ts)]
     due.sort(key=lambda h: (h.wake, h.id))
