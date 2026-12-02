@@ -1285,12 +1285,12 @@ class NetworkService:
             # descendant whose parent the peer does not have.
             canonical = None
             try:
-                tip = db.get_canonical_head()
-                tip_hash = str(tip.get("block_hash")) if isinstance(tip, dict) else ""
-                if tip_hash:
-                    canonical = set(db.get_chain_path(tip_hash, self._genesis_hash))
+                head = db.get_canonical_head()
+                head_hash = str(head.get("block_hash")) if isinstance(head, dict) else ""
+                if head_hash:
+                    canonical = set(db.get_chain_path(head_hash, self._genesis_hash))
                     canonical.add(self._genesis_hash)
-                    canonical.add(tip_hash)
+                    canonical.add(head_hash)
             except Exception:
                 canonical = None
 
