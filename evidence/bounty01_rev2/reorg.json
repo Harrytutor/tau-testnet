@@ -10,5 +10,7 @@
   "refund": 200,
   "bob": 4002,
   "proposer_fees": 2,
-  "clock_refund_reapplied": true
+  "clock_refund_reapplied": true,
+  "ci_run": "https://github.com/Harrytutor/tau-testnet/actions/runs/46939707841",
+  "ci_conclusion": "success"
 }
