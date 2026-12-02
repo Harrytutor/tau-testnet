@@ -105,7 +105,7 @@ The same clauses now also run inside `TauConsensusEngine.apply_block` (`consensu
 - 17 holdings due in one block: 16 are stepped, 1 waits, the next block steps it. 9 clause texts due in one block: 8 are stepped, 1 waits.
 - Two processes replay the winning history and print the same `payment_abi` root. The losing fork's root differs. Reloading that root from `payment_abi_v1` on disk reproduces it.
 
-A `chain_state.reorg_to` of a stored block tree was not run: replay here is two processes applying the same blocks through `apply_block`, not a p2p sync. The book is committed on the canonical-state path, which is what a restart loads.
+`chain_state.reorg_to` was run on a stored tree. A shared install block forks into a height-2 branch (Bob pays 300; holding `01b4d306e28f8864` keeps 60) and a height-3 branch (Bob pays 1000, then the deadline clock refunds the 200 that was held). After `reorg_to` the height-3 head, that losing holding is gone, Alice has 996, Bob 4002, the proposer 2, and the book root is `68ea01b174ef510ae2cc0dc3f08449affd9393aad9f3f9f6c6573b3c3e56b962`, the same root a clean replay of the winning blocks produces. Recorded in `evidence/bounty01_rev2/reorg.json`. The book is also committed on the canonical-state path, which is what a restart loads.
 
 The composition is those outputs joined by the harness. Bob pays Alice 1000. The split holds 200 for Carol's allowance and reserves 4; Alice keeps 796. A draw before 1 Dec 2026 (`1796083200`) writes 0. Week 0 pays 40 and refuses 70. The next week pays 60. On 1 Jan 2027 (`1798761600`) the clock, fee 1 from the reserve, pays the remaining 100 to Alice. Alice signed nothing after install. 796 + 40 + 60 + 100 + 3 back to Bob + 1 to the proposer = 1000.
 

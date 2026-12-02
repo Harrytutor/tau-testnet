@@ -1,0 +1,14 @@
+{
+  "reorg_to": "chain_state.reorg_to",
+  "winning_height": 3,
+  "losing_height": 2,
+  "losing_holding_undone": "01b4d306e28f8864",
+  "winning_holding_refunded": "b169e77ee1cf6fa3",
+  "book_root": "68ea01b174ef510ae2cc0dc3f08449affd9393aad9f3f9f6c6573b3c3e56b962",
+  "clean_replay_root": "68ea01b174ef510ae2cc0dc3f08449affd9393aad9f3f9f6c6573b3c3e56b962",
+  "alice": 996,
+  "refund": 200,
+  "bob": 4002,
+  "proposer_fees": 2,
+  "clock_refund_reapplied": true
+}

@@ -389,6 +389,106 @@ def test_two_nodes_reorg_and_restart(tmp_path):
     assert printed[-1] == win
 
 
+def test_reorg_to_replays_the_heavier_branch_and_drops_the_losing_holding(tmp_path):
+    """Two stored branches. reorg_to the longer one. The book root matches a
+    clean replay, the losing holding is gone, and the winner's clock refund
+    and fee are applied."""
+    from unittest.mock import patch
+    from blake3 import blake3
+
+    import config
+    import db
+    import chain_state
+    from block import Block
+
+    install = [
+        _clause(ALICE, SK_ALICE, 0, 1, SPLIT, on_arrival=True, key_param=CAROL),
+        _clause(ALICE, SK_ALICE, 1, 2, ALLOWANCE, amount_param=100,
+                time0=OPEN, time1=DEADLINE),
+    ]
+    lose_pay = [tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "300"]]})]
+    win_pay = [tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "1000"]]})]
+    lose_id = blake3(f"{BOB}:0:{ALICE}:300:2".encode()).hexdigest()[:16]
+    win_id = blake3(f"{BOB}:0:{ALICE}:1000:2".encode()).hexdigest()[:16]
+
+    saved_db = config.STRING_DB_PATH
+    config.set_database_path(str(tmp_path / "reorg.sqlite"))
+    if getattr(db, "_db_conn", None) is not None:
+        db._db_conn.close()
+        db._db_conn = None
+    verify = patch(
+        "consensus.engine.TauConsensusEngine.verify_block_header", return_value=True,
+    )
+    verify.start()
+    try:
+        chain_state.load_genesis(
+            os.path.join(os.path.dirname(__file__), "..", "networks", "tau-testnet-v2", "genesis.json")
+        )
+        chain_state._genesis_accounts_state = {
+            ALICE: 0, BOB: 5000, CAROL: 100, PROPOSER: 0,
+        }
+        chain_state._genesis_faucet_amount = 0
+        chain_state._lifecycle_manager.faucet_amount = 0
+        genesis = db.get_genesis_hash()
+        common = Block.create(1, genesis, install, PROPOSER, timestamp=OPEN - 10)
+        lost = Block.create(2, common.block_hash, lose_pay, PROPOSER, timestamp=OPEN)
+        won2 = Block.create(2, common.block_hash, win_pay, PROPOSER, timestamp=OPEN)
+        won3 = Block.create(3, won2.block_hash, [], PROPOSER, timestamp=DEADLINE)
+        assert won3.header.block_number > lost.header.block_number
+        for block in (common, lost, won2, won3):
+            db.add_block(block)
+
+        assert chain_state.reorg_to(lost.block_hash) is True
+        book = chain_state._lifecycle_manager.payment_abi
+        assert lose_id in book.holdings
+        assert book.holdings[lose_id].pay == 60
+        assert win_id not in book.holdings
+
+        assert chain_state.reorg_to(won3.block_hash) is True
+        book = chain_state._lifecycle_manager.payment_abi
+        assert lose_id not in book.holdings
+        assert win_id not in book.holdings
+        root = book.root().hex()
+        assert chain_state.get_balance(ALICE) == 996
+        assert chain_state.get_balance(BOB) == 4002
+        assert chain_state.get_balance(PROPOSER) == 2
+        assert db.get_canonical_head()["block_hash"] == won3.block_hash
+
+        replay = chain_state._rebuild_state_from_blockchain_internal(
+            0, path_hashes=[common.block_hash, won2.block_hash, won3.block_hash],
+        )
+        assert replay.ok, replay.reason
+        assert chain_state._lifecycle_manager.payment_abi.root().hex() == root
+        assert lose_id not in chain_state._lifecycle_manager.payment_abi.holdings
+        evidence = os.path.join(
+            os.path.dirname(__file__), "..", "evidence", "bounty01_rev2", "reorg.json",
+        )
+        if os.environ.get("TAU_RECORD_EVIDENCE") == "1":
+            import json
+            with open(evidence, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "reorg_to": "chain_state.reorg_to",
+                    "winning_height": 3,
+                    "losing_height": 2,
+                    "losing_holding_undone": lose_id,
+                    "winning_holding_refunded": win_id,
+                    "book_root": root,
+                    "clean_replay_root": root,
+                    "alice": 996,
+                    "refund": 200,
+                    "bob": 4002,
+                    "proposer_fees": 2,
+                    "clock_refund_reapplied": True,
+                }, fh, indent=2)
+                fh.write("\n")
+    finally:
+        verify.stop()
+        config.set_database_path(saved_db)
+        if getattr(db, "_db_conn", None) is not None:
+            db._db_conn.close()
+            db._db_conn = None
+
+
 def replay_winning():
     node = Chain({ALICE: 0, BOB: 5000, CAROL: 100})
     node.block([
