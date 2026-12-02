@@ -94,7 +94,18 @@ Rent's created step sets the wake to time parameter 0. A clock step at or after 
 
 Allowance's created step sets r0 and r2 to 0 and the wake to time parameter 1. A draw pays the asked amount to `i203` only for the beneficiary, only in `[open, deadline)`, and only when the asked amount fits the week's remainder. The same week adds into r0. A new week, `(i209 - i208) / 604800` different from r2, starts r0 over. At the deadline the clock pays `i204` to the owner. The engine wrote 0 before the open, 40 in week 0 with r0 = 40, 0 for a further 70 in that week, 60 in the next week with r0 = 60 and r2 = 1, 0 for a stranger, and 100 to the owner at the deadline with wake 0.
 
-Each of the 14 steps was repeated on a newly built interpreter. The outputs matched. That is the restart check this run can make. Applying the same steps through `consensus/engine.py`, and a two-node reorg, have not been run: the book is not in the node. o5 was not executed; the screen is specified above.
+Each of the 14 steps was repeated on a newly built interpreter. The outputs matched.
+
+The same clauses now also run inside `TauConsensusEngine.apply_block` (`consensus/payment_abi.py`, called from the transaction loop and the end-of-block sweep). `tests/test_payment_abi_apply.py` on this engine:
+
+- Split of 1000, allowance 100 a week: Alice keeps 796, the shop receives 100, the refund is 100, 3 of the reserve returns to Bob, the proposer receives 6 (1 arrival + 4 executes + 1 clock). Supply stays 5100.
+- Rent funded with 500: the holding is 496 plus a reserve of 4. The due clock with an amount parameter of 500 pays nothing and moves the wake forward a week. The deadline clock returns 496 to Alice.
+- o5 that blocks the shop key: a draw to the shop leaves the holding at 200. A draw to Carol pays 40. An o5 that blocks every key still lets the deadline refund reach Alice (956). A rule-change guard that blocks kind 6 refuses a replacement. A live holding refuses a replacement with no guard.
+- A reserve of 1 pays the proposer 1 on the due block and the next due block returns the pay balance to the origin.
+- 17 holdings due in one block: 16 are stepped, 1 waits, the next block steps it. 9 clause texts due in one block: 8 are stepped, 1 waits.
+- Two processes replay the winning history and print the same `payment_abi` root. The losing fork's root differs. Reloading that root from `payment_abi_v1` on disk reproduces it.
+
+A `chain_state.reorg_to` of a stored block tree was not run: replay here is two processes applying the same blocks through `apply_block`, not a p2p sync. The book is committed on the canonical-state path, which is what a restart loads.
 
 The composition is those outputs joined by the harness. Bob pays Alice 1000. The split holds 200 for Carol's allowance and reserves 4; Alice keeps 796. A draw before 1 Dec 2026 (`1796083200`) writes 0. Week 0 pays 40 and refuses 70. The next week pays 60. On 1 Jan 2027 (`1798761600`) the clock, fee 1 from the reserve, pays the remaining 100 to Alice. Alice signed nothing after install. 796 + 40 + 60 + 100 + 3 back to Bob + 1 to the proposer = 1000.
 

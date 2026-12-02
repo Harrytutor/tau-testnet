@@ -127,8 +127,11 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
         # Programmable-payment types sign exactly the fields apply will read.
         # Unknown types gain nothing: an absent type has an empty overlay.
         from consensus.payments import PAYMENT_TX_TYPES, signing_overlay
+        from consensus.payment_abi import ABI_TX_TYPES, signing_overlay as abi_overlay
         if tx_type in PAYMENT_TX_TYPES:
             signing_dict.update(signing_overlay(payload))
+        elif tx_type in ABI_TX_TYPES:
+            signing_dict.update(abi_overlay(payload))
 
     return json.dumps(signing_dict, sort_keys=True, separators=(",", ":")).encode()
 

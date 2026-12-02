@@ -234,6 +234,9 @@ def _escrow_total(lm) -> int:
     payments = getattr(lm, "programmable", None)
     if payments is not None:
         total += payments.escrow_total()
+    abi = getattr(lm, "payment_abi", None)
+    if abi is not None:
+        total += abi.escrow_total()
     return total
 
 
@@ -913,6 +916,8 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         payment_events = sweep_payments(
             lm, t_bals, t_seqs, block.header.block_number, block.header.timestamp
         )
+        from .payment_abi import sweep_clock
+        sweep_clock(lm, t_bals, block.header.timestamp, block.header.proposer_pubkey)
         _release_rule_changes(
             lm, block.header.block_number, block.header.timestamp,
             getattr(
@@ -2647,6 +2652,23 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 "Retractable transfer retracted: " + request.retractable_id.hex()
                             )
 
+            elif tx_type in ("payment_clause_set", "payment_execute"):
+                from .payment_abi import stage_clause, stage_execute
+                if accepted_in_block and not hard_reject:
+                    if tx_type == "payment_clause_set":
+                        ok, detail = stage_clause(tx, lifecycle_mgr, int(block_timestamp or 0))
+                    else:
+                        ok, detail = stage_execute(
+                            tx, lifecycle_mgr, int(block_timestamp or 0),
+                            _read_bal, staged_writes,
+                            proposer_pubkey if isinstance(proposer_pubkey, str) else "",
+                        )
+                    if not ok:
+                        tx_receipt["logs"].append(detail)
+                        tx_receipt["reason"] = "payment_abi_rejected"
+                        accepted_in_block = False
+                    else:
+                        tx_receipt["logs"].append("payment abi applied")
             elif tx_type in PAYMENT_TX_TYPES:
                 from .payments import resolve_chain_id, stage_tx as stage_payment_tx
                 operations = {}
@@ -3214,6 +3236,22 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
                 if route_events:
                     tx_receipt["receive_routes"] = route_events
+            if (accepted_in_block and not hard_reject and routable_credits
+                    and tx_type == "user_tx"):
+                from .payment_abi import apply_arrivals
+                ok, detail = apply_arrivals(
+                    lifecycle_mgr, routable_credits,
+                    sender if isinstance(sender, str) else "",
+                    proposer_pubkey if isinstance(proposer_pubkey, str) else "",
+                    int(block_timestamp or 0), _read_bal, staged_writes,
+                    tx.get("tx_id") or str(i),
+                    sequence=int(sequence_number or 0),
+                )
+                if not ok:
+                    tx_receipt["logs"].append(detail)
+                    tx_receipt["reason"] = "payment_arrival_rejected"
+                    accepted_in_block = False
+                    staged_writes.clear()
             if accepted_in_block and not hard_reject and pending_payment is not None:
                 if pending_payment.commit is not None:
                     info = pending_payment.commit(_lifecycle_for_write().programmable)

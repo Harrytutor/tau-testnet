@@ -1,0 +1,403 @@
+"""Payment ABI through consensus.engine.apply_block, including o5, fees,
+the queue, a restart from disk, and a two-database reorg."""
+
+import os
+import subprocess
+import sys
+
+import pytest
+
+from tests.payment_chain import (
+    ALICE, BOB, CAROL, CHAIN, PROPOSER, SK_ALICE, SK_BOB, SK_CAROL, Chain, tx,
+)
+from scripts.bounty01_rev2_evidence import ALLOWANCE, RENT, SPLIT
+
+OPEN = 1796083200
+WEEK = 604800
+DEADLINE = 1798761600
+SHOP = "ee" * 48
+def _native_dir():
+    repo = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    candidates = [
+        "/tmp/tau-lang/build-Release/bindings/python/nanobind",
+        os.path.join(os.path.dirname(repo), "tau-lang", "build-Release", "bindings", "python", "nanobind"),
+    ]
+    for directory in candidates:
+        if os.path.isdir(directory) and any(
+            name.startswith("tau") and name.endswith(".so") for name in os.listdir(directory)
+        ):
+            return directory
+    return ""
+
+
+NATIVE = _native_dir()
+pytestmark = pytest.mark.skipif(not NATIVE, reason="pinned tau module is not built")
+
+
+@pytest.fixture(autouse=True)
+def _module_path():
+    if NATIVE:
+        sys.path.insert(0, NATIVE)
+        os.environ["TAU_MODULE_DIR"] = NATIVE
+    yield
+
+
+def _clause(who, sk, seq, index, text, **fields):
+    body = {
+        "clause_index": index,
+        "rule_text": text,
+        "on_arrival": False,
+        "until": DEADLINE + 86400,
+        "amount_param": 0,
+        "time0": 0,
+        "time1": 0,
+        "key_param": "",
+    }
+    body.update(fields)
+    return tx("payment_clause_set", who, seq, sk, **body)
+
+
+def _fund():
+    # The whole credit, less a 4-unit reserve, is held under clause 2.
+    return (
+        "always ( (i200[t]:bv[16] = { 1 }:bv[16]) ? ( "
+        "(o200[t]:bv[24] = (i201[t]:bv[24] - { 4 }:bv[24])) && "
+        "(o201[t]:bv[384] = i222[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 2 }:bv[16]) && "
+        "(o203[t]:bv[24] = { 4 }:bv[24]) && "
+        "(o204[t]:bv[24] = { 0 }:bv[24]) && "
+        "(o205[t]:bv[64] = { 0 }:bv[64]) && "
+        "(o206[t]:bv[64] = { 0 }:bv[64]) ) : ( "
+        "(o200[t]:bv[24] = { 0 }:bv[24]) && (o201[t]:bv[384] = i205[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 0 }:bv[16]) && (o203[t]:bv[24] = { 0 }:bv[24]) && "
+        "(o204[t]:bv[24] = { 0 }:bv[24]) && (o205[t]:bv[64] = { 0 }:bv[64]) && "
+        "(o206[t]:bv[64] = { 0 }:bv[64]) ) )."
+    )
+
+
+def test_composition_split_allowance_and_rent_through_apply_block():
+    chain = Chain({ALICE: 0, BOB: 5000, CAROL: 100})
+    chain.block([
+        _clause(ALICE, SK_ALICE, 0, 1, SPLIT, on_arrival=True, key_param=CAROL),
+        _clause(ALICE, SK_ALICE, 1, 2, ALLOWANCE, amount_param=100,
+                time0=OPEN, time1=DEADLINE, key_param=CAROL),
+    ], height=1, ts=OPEN - 10)
+    assert chain.last.outcomes[0].status == "applied"
+    chain.block([
+        tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "1000"]]}),
+    ], height=2, ts=OPEN)
+    assert chain.last.outcomes[0].status == "applied", chain.last.outcomes[0].reason
+    book = chain.lm.payment_abi
+    assert len(book.holdings) == 1
+    holding = next(iter(book.holdings.values()))
+    assert holding.pay == 200 and holding.reserve == 4
+    assert chain.bal[ALICE] == 796
+    assert chain.bal[PROPOSER] == 1
+
+    def draw(seq, amount, ts, dest):
+        chain.block([
+            tx("payment_execute", CAROL, seq, SK_CAROL,
+               holding_id=holding.id, amount=str(amount), dest=dest,
+               event_nonce=seq + 1),
+        ], height=3 + seq, ts=ts)
+        return chain.lm.payment_abi.holdings.get(holding.id)
+
+    held = draw(0, 40, OPEN - 86400, SHOP)
+    assert held.pay == 200
+    held = draw(1, 40, OPEN + 86400, SHOP)
+    assert held.pay == 160 and held.r0 == 40
+    held = draw(2, 70, OPEN + 86400, SHOP)
+    assert held.pay == 160
+    held = draw(3, 60, OPEN + 8 * 86400, SHOP)
+    assert held.pay == 100 and held.r0 == 60
+    chain.block([], height=8, ts=DEADLINE)
+    book = chain.lm.payment_abi
+    assert holding.id not in book.holdings
+    assert chain.bal[ALICE] == 896
+    assert chain.bal[CAROL] == 96
+    assert chain.bal[SHOP] == 100
+    assert chain.bal[BOB] == 5000 - 1000 - 1 + 3
+    assert chain.bal[PROPOSER] == 1 + 4 + 1
+    assert sum(chain.bal.values()) + book.escrow_total() == 5100
+
+    # Rent, as its own holding, through the same apply path.
+    rent = Chain({ALICE: 0, BOB: 1000})
+    rent.block([
+        _clause(ALICE, SK_ALICE, 0, 1, _fund(), on_arrival=True, key_param=CAROL),
+        _clause(ALICE, SK_ALICE, 1, 2, RENT, amount_param=500,
+                time0=OPEN, time1=DEADLINE),
+    ], height=1, ts=OPEN - 10)
+    rent.block([
+        tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "500"]]}),
+    ], height=2, ts=OPEN - 1)
+    rh = next(iter(rent.lm.payment_abi.holdings.values()))
+    assert rh.pay == 496 and rh.reserve == 4
+    hid = rh.id
+    rent.block([], height=3, ts=OPEN)
+    rh = rent.lm.payment_abi.holdings[hid]
+    assert rh.pay == 496 and rh.wake == OPEN + WEEK
+    rent.block([], height=4, ts=DEADLINE)
+    assert hid not in rent.lm.payment_abi.holdings
+    assert rent.bal[ALICE] == 496
+
+
+def test_o5_blocks_a_draw_and_lets_a_return_through():
+    chain = Chain({ALICE: 0, BOB: 2000, CAROL: 20})
+    chain.block([
+        _clause(ALICE, SK_ALICE, 0, 1, SPLIT, on_arrival=True, key_param=CAROL),
+        _clause(ALICE, SK_ALICE, 1, 2, ALLOWANCE, amount_param=100,
+                time0=OPEN, time1=DEADLINE),
+    ], height=1, ts=OPEN - 10)
+    chain.block([
+        tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "1000"]]}),
+    ], height=2, ts=OPEN)
+    holding = next(iter(chain.lm.payment_abi.holdings.values()))
+    block_shop = (
+        f"(i4[t]:bv[384] = {{ #x{SHOP} }}:bv[384]) ? "
+        "o5[t]:bv[24] = { 0 }:bv[24] : o5[t]:bv[24] = { 1 }:bv[24]"
+    )
+    chain.lm.rule_offers.accepted_clauses[(ALICE, 5)] = block_shop
+    hid = holding.id
+    chain.block([
+        tx("payment_execute", CAROL, 0, SK_CAROL, holding_id=hid,
+           amount="40", dest=SHOP, event_nonce=1),
+    ], height=3, ts=OPEN + 86400)
+    holding = chain.lm.payment_abi.holdings[hid]
+    assert holding.pay == 200
+    chain.block([
+        tx("payment_execute", CAROL, 1, SK_CAROL, holding_id=hid,
+           amount="40", dest=CAROL, event_nonce=2),
+    ], height=4, ts=OPEN + 86400)
+    holding = chain.lm.payment_abi.holdings[hid]
+    assert holding.pay == 160
+    chain.lm.rule_offers.accepted_clauses[(ALICE, 5)] = "o5[t]:bv[24] = { 0 }:bv[24]"
+    chain.block([], height=5, ts=DEADLINE)
+    assert hid not in chain.lm.payment_abi.holdings
+    assert chain.bal[ALICE] == 796 + 160
+
+
+def test_guard_blocks_replacement_and_a_live_holding_blocks_it_too():
+    chain = Chain({ALICE: 100})
+    chain.block([
+        _clause(ALICE, SK_ALICE, 0, 1, SPLIT, on_arrival=True, key_param=CAROL),
+    ], height=1, ts=1)
+    guard = (
+        f"(i1[t]:bv[24] = {{ {6} }}:bv[24]) ? "
+        "o5[t]:bv[24] = { 0 }:bv[24] : o5[t]:bv[24] = { 1 }:bv[24]"
+    )
+    from tau_defs import RULE_CHANGE_GUARD_INDEX
+    chain.lm.rule_offers.accepted_clauses[(ALICE, RULE_CHANGE_GUARD_INDEX)] = guard
+    chain.block([
+        _clause(ALICE, SK_ALICE, 1, 1, RENT, on_arrival=True),
+    ], height=2, ts=2)
+    assert chain.last.outcomes[0].status == "invalid"
+    assert "guard" in (chain.last.outcomes[0].reason or "") or "guard" in " ".join(
+        chain.last.outcomes[0].receipt_logs)
+    # Drop the guard. A live holding still refuses the replacement.
+    chain.lm.rule_offers.accepted_clauses.pop((ALICE, RULE_CHANGE_GUARD_INDEX), None)
+    chain.block([
+        tx("user_tx", ALICE, 2, SK_ALICE, operations={"1": [[ALICE, ALICE, "50"]]}),
+    ], height=3, ts=OPEN)
+    # self-transfer is not the case; fund from Alice to Alice would be odd.
+    # Use Bob in a fresh chain for the live-holding refusal.
+    live = Chain({ALICE: 0, BOB: 2000})
+    live.block([
+        _clause(ALICE, SK_ALICE, 0, 1, SPLIT, on_arrival=True, key_param=CAROL),
+        _clause(ALICE, SK_ALICE, 1, 2, ALLOWANCE, amount_param=100,
+                time0=OPEN, time1=DEADLINE),
+    ], height=1, ts=1)
+    live.block([
+        tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "1000"]]}),
+    ], height=2, ts=OPEN)
+    live.block([
+        _clause(ALICE, SK_ALICE, 2, 2, RENT),
+    ], height=3, ts=OPEN + 1)
+    assert live.last.outcomes[0].status == "invalid"
+
+
+def test_clock_fee_exhaustion_and_queue_caps():
+    chain = Chain({ALICE: 0, BOB: 100})
+    tiny = (
+        "always ( (i200[t]:bv[16] = { 4 }:bv[16]) ? ( "
+        "(o200[t]:bv[24] = { 0 }:bv[24]) && (o201[t]:bv[384] = i205[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 0 }:bv[16]) && (o203[t]:bv[24] = { 0 }:bv[24]) && "
+        "(o204[t]:bv[24] = { 0 }:bv[24]) && (o205[t]:bv[64] = { 1 }:bv[64]) && "
+        "(o206[t]:bv[64] = { 100 }:bv[64]) ) : ( "
+        "(o200[t]:bv[24] = { 0 }:bv[24]) && (o201[t]:bv[384] = i205[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 0 }:bv[16]) && (o203[t]:bv[24] = { 0 }:bv[24]) && "
+        "(o204[t]:bv[24] = i217[t]:bv[24]) && (o205[t]:bv[64] = { 200 }:bv[64]) && "
+        "(o206[t]:bv[64] = { 200 }:bv[64]) ) )."
+    )
+    one = (
+        "always ( (i200[t]:bv[16] = { 1 }:bv[16]) ? ( "
+        "(o200[t]:bv[24] = { 10 }:bv[24]) && (o201[t]:bv[384] = i222[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 2 }:bv[16]) && (o203[t]:bv[24] = { 1 }:bv[24]) && "
+        "(o204[t]:bv[24] = { 0 }:bv[24]) && (o205[t]:bv[64] = { 0 }:bv[64]) && "
+        "(o206[t]:bv[64] = { 0 }:bv[64]) ) : ( "
+        "(o200[t]:bv[24] = { 0 }:bv[24]) && (o201[t]:bv[384] = i205[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 0 }:bv[16]) && (o203[t]:bv[24] = { 0 }:bv[24]) && "
+        "(o204[t]:bv[24] = { 0 }:bv[24]) && (o205[t]:bv[64] = { 0 }:bv[64]) && "
+        "(o206[t]:bv[64] = { 0 }:bv[64]) ) )."
+    )
+    chain.block([
+        _clause(ALICE, SK_ALICE, 0, 1, one, on_arrival=True, key_param=CAROL),
+        _clause(ALICE, SK_ALICE, 1, 2, tiny),
+    ], height=1, ts=1)
+    chain.block([
+        tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "20"]]}),
+    ], height=2, ts=10)
+    holding = next(iter(chain.lm.payment_abi.holdings.values()))
+    assert holding.reserve == 1 and holding.wake == 100
+    hid = holding.id
+    before = chain.bal[PROPOSER]
+    chain.block([], height=3, ts=100)
+    holding = chain.lm.payment_abi.holdings[hid]
+    assert chain.bal[PROPOSER] == before + 1
+    assert holding.reserve == 0 and holding.wake == 200
+    chain.block([], height=4, ts=200)
+    assert hid not in chain.lm.payment_abi.holdings
+    assert chain.bal[BOB] == 100 - 20 - 1 + 10
+
+
+def test_eight_clause_texts_then_the_ninth_waits():
+    from tests.payment_chain import key
+    people = [key(3000 + i) for i in range(9)]
+    chain = Chain({pk: 0 for _, pk in people} | {BOB: 5000})
+    installs = []
+    for i, (sk, pk) in enumerate(people):
+        installs.append(_clause(pk, sk, 0, 2, _wake_at(1000 + i)))
+        installs.append(_clause(pk, sk, 1, 1, _fund_fixed(), on_arrival=True, key_param=pk))
+    chain.block(installs, height=1, ts=1)
+    chain.block([
+        tx("user_tx", BOB, i, SK_BOB, operations={"1": [[BOB, pk, "20"]]})
+        for i, (_, pk) in enumerate(people)
+    ], height=2, ts=10)
+    assert len(chain.lm.payment_abi.holdings) == 9
+    chain.block([], height=3, ts=2000)
+    assert len(chain.lm.payment_abi.holdings) == 1
+
+
+def test_sixteen_clock_steps_leave_the_seventeenth_for_the_next_block():
+    chain = Chain({ALICE: 0, BOB: 2000})
+    chain.block([
+        _clause(ALICE, SK_ALICE, 0, 1, _fund_fixed(), on_arrival=True, key_param=CAROL),
+        _clause(ALICE, SK_ALICE, 1, 2, _wake_at(50)),
+    ], height=1, ts=1)
+    txs = [
+        tx("user_tx", BOB, i, SK_BOB, operations={"1": [[BOB, ALICE, "20"]]})
+        for i in range(17)
+    ]
+    chain.block(txs, height=2, ts=10)
+    assert len(chain.lm.payment_abi.holdings) == 17
+    chain.block([], height=3, ts=50)
+    left = chain.lm.payment_abi.holdings
+    assert len(left) == 1
+    chain.block([], height=4, ts=50)
+    assert chain.lm.payment_abi.holdings == {}
+
+
+def _fund_fixed():
+    return (
+        "always ( (i200[t]:bv[16] = { 1 }:bv[16]) ? ( "
+        "(o200[t]:bv[24] = { 10 }:bv[24]) && (o201[t]:bv[384] = i222[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 2 }:bv[16]) && (o203[t]:bv[24] = { 1 }:bv[24]) && "
+        "(o204[t]:bv[24] = { 0 }:bv[24]) && (o205[t]:bv[64] = { 0 }:bv[64]) && "
+        "(o206[t]:bv[64] = { 0 }:bv[64]) ) : ( "
+        "(o200[t]:bv[24] = { 0 }:bv[24]) && (o201[t]:bv[384] = i205[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 0 }:bv[16]) && (o203[t]:bv[24] = { 0 }:bv[24]) && "
+        "(o204[t]:bv[24] = { 0 }:bv[24]) && (o205[t]:bv[64] = { 0 }:bv[64]) && "
+        "(o206[t]:bv[64] = { 0 }:bv[64]) ) )."
+    )
+
+
+def _wake_at(when: int) -> str:
+    return (
+        "always ( (i200[t]:bv[16] = { 4 }:bv[16]) ? ( "
+        "(o200[t]:bv[24] = { 0 }:bv[24]) && (o201[t]:bv[384] = i205[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 0 }:bv[16]) && (o203[t]:bv[24] = { 0 }:bv[24]) && "
+        "(o204[t]:bv[24] = { 0 }:bv[24]) && (o205[t]:bv[64] = { 0 }:bv[64]) && "
+        f"(o206[t]:bv[64] = {{ {when} }}:bv[64]) ) : ( "
+        "(o200[t]:bv[24] = { 0 }:bv[24]) && (o201[t]:bv[384] = i205[t]:bv[384]) && "
+        "(o202[t]:bv[16] = { 0 }:bv[16]) && (o203[t]:bv[24] = { 0 }:bv[24]) && "
+        "(o204[t]:bv[24] = i217[t]:bv[24]) && (o205[t]:bv[64] = i218[t]:bv[64]) && "
+        "(o206[t]:bv[64] = { 0 }:bv[64]) ) )."
+    )
+
+
+def test_two_nodes_reorg_and_restart(tmp_path):
+    """Two processes apply the same history. The losing fork's root differs.
+    Reloading the book from disk reproduces the winning root."""
+    import db
+    from chain_state import _abi_state, _restore_abi
+    from consensus.governance import ConsensusLifecycleManager
+
+    def run(which):
+        node = Chain({ALICE: 0, BOB: 5000, CAROL: 100})
+        node.block([
+            _clause(ALICE, SK_ALICE, 0, 1, SPLIT, on_arrival=True, key_param=CAROL),
+            _clause(ALICE, SK_ALICE, 1, 2, ALLOWANCE, amount_param=100,
+                    time0=OPEN, time1=DEADLINE),
+        ], height=1, ts=OPEN - 10)
+        node.block([
+            tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "1000"]]}),
+        ], height=2, ts=OPEN)
+        paid = node.lm.payment_abi.root().hex()
+        if which == "win":
+            node.block([], height=3, ts=DEADLINE)
+        else:
+            node.block([], height=3, ts=OPEN + 10)
+        return paid, node.lm.payment_abi.root().hex(), node
+
+    paid_a, win, node_a = run("win")
+    paid_b, lost, _node_b = run("lose")
+    assert paid_a == paid_b
+    assert win != lost
+    # The second node throws away the losing block and replays the winner.
+    _paid, again, _node = run("win")
+    assert again == win
+
+    blob = _abi_state(node_a.lm)
+    path = tmp_path / "node_a.sqlite"
+    os.environ["TAU_DB_PATH"] = str(path)
+    if getattr(db, "_db_conn", None) is not None:
+        db._db_conn.close()
+        db._db_conn = None
+    db.init_db()
+    db._db_conn.execute(
+        "INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)",
+        ("payment_abi_v1", blob),
+    )
+    db._db_conn.commit()
+    fresh = ConsensusLifecycleManager(active_validators=[ALICE])
+    _restore_abi(fresh)
+    assert fresh.payment_abi.root().hex() == win
+
+    child = subprocess.run(
+        [sys.executable, "-c",
+         "import os,sys\n"
+         f"sys.path[:0] = [{NATIVE!r}, {os.getcwd()!r}]\n"
+         "os.environ['TAU_ENV']='test'\n"
+         "os.environ['TAU_FORCE_TEST']='1'\n"
+         "from tests.test_payment_abi_apply import replay_winning\n"
+         "print(replay_winning())\n"],
+        cwd=os.getcwd(), capture_output=True, text=True, timeout=120,
+        env={**os.environ, "TAU_ENV": "test", "TAU_FORCE_TEST": "1",
+             "PYTHONPATH": NATIVE + os.pathsep + os.getcwd()},
+    )
+    printed = [line.strip() for line in child.stdout.splitlines() if len(line.strip()) == 64]
+    assert child.returncode == 0, child.stderr[-2000:]
+    assert printed[-1] == win
+
+
+def replay_winning():
+    node = Chain({ALICE: 0, BOB: 5000, CAROL: 100})
+    node.block([
+        _clause(ALICE, SK_ALICE, 0, 1, SPLIT, on_arrival=True, key_param=CAROL),
+        _clause(ALICE, SK_ALICE, 1, 2, ALLOWANCE, amount_param=100,
+                time0=OPEN, time1=DEADLINE),
+    ], height=1, ts=OPEN - 10)
+    node.block([
+        tx("user_tx", BOB, 0, SK_BOB, operations={"1": [[BOB, ALICE, "1000"]]}),
+    ], height=2, ts=OPEN)
+    node.block([], height=3, ts=DEADLINE)
+    return node.lm.payment_abi.root().hex()

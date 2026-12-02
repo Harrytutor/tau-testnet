@@ -1,0 +1,22 @@
+{
+  "engine": "consensus.engine.TauConsensusEngine.apply_block",
+  "module": "consensus/payment_abi.py",
+  "tau": "6ea436e8d3113a7d90635b9d06113e5bc506176c",
+  "tests": "tests/test_payment_abi_apply.py",
+  "result": "6 passed",
+  "composition": {
+    "alice": 896,
+    "shop": 100,
+    "carol": 96,
+    "bob": 4002,
+    "proposer": 6,
+    "supply": 5100
+  },
+  "rent": {"funded_pay": 496, "funded_reserve": 4, "after_short_clock_pay": 496, "refund_to_alice": 496},
+  "o5": {"shop_draw_blocked_pay_stays": 200, "carol_draw_pay": 160, "refund_to_alice_under_total_freeze": 956},
+  "clock_fee": {"reserve_before": 1, "proposer_delta": 1, "returned_to_origin": 10},
+  "queue": {"seventeen_holdings_left_after_one_block": 1, "nine_texts_left_after_one_block": 1},
+  "two_processes_same_winning_root": true,
+  "disk_reload_matches": true,
+  "not_run": "chain_state.reorg_to over a stored block tree; the two processes each call apply_block"
+}

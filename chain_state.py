@@ -540,6 +540,26 @@ def _overrun_tx(block, opened_as) -> str:
     return opened_as or "?"
 
 
+def _abi_state(lm) -> str:
+    import json
+    book = getattr(lm, "payment_abi", None)
+    if book is None:
+        return json.dumps({"clauses": [], "holdings": []})
+    return json.dumps(book.snapshot(), sort_keys=True, separators=(",", ":"))
+
+
+def _restore_abi(lm) -> None:
+    import json
+    from consensus.payment_abi import restore_book
+    raw = db.get_chain_state_value("payment_abi_v1", None)
+    if not raw:
+        return
+    try:
+        lm.payment_abi = restore_book(json.loads(raw))
+    except (TypeError, ValueError) as exc:
+        raise DatabaseError(f"corrupt payment abi state: {exc}") from exc
+
+
 def _payments_state(lm) -> str:
     """Canonical JSON of the programmable-payment books. Empty is still written."""
     import json
@@ -618,6 +638,7 @@ def _canonical_state_kwargs(next_snapshot, *, head_hash, head_num) -> dict:
         approval_slots_active=lm.approval_slots_active,
         retractable_transfers=_retractable_state(lm),
         programmable_payments=_payments_state(lm),
+        payment_abi=_abi_state(lm),
         eligibility_mode=lm.eligibility_mode,
         fee_beneficiary=lm.fee_beneficiary,
         last_transfer_ts=merged_ts,
@@ -2397,6 +2418,7 @@ def load_state_from_db() -> bool:
         _restore_rule_change_requests(_lifecycle_manager)
         _restore_retractables(_lifecycle_manager)
         _restore_payments(_lifecycle_manager)
+        _restore_abi(_lifecycle_manager)
         # One-way activation flag: rehydrated BEFORE anything reads the reserved
         # stream set, so a restarted node does not briefly un-reserve i18..i25.
         persisted_slots = db.get_chain_state_value("approval_slots_active", _MISSING)
@@ -2484,6 +2506,7 @@ def commit_state_to_db(block_hash: str, block_number: int):
         approval_slots_active=approval_slots_active_snapshot,
         retractable_transfers=retractable_snapshot,
         programmable_payments=_payments_state(_lifecycle_manager),
+        payment_abi=_abi_state(_lifecycle_manager),
     )
 
 def tick_governance(height: int):
@@ -2982,6 +3005,7 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
                 approval_slots_active=_lifecycle_manager.approval_slots_active,
                 retractable_transfers=_retractable_state(_lifecycle_manager),
                 programmable_payments=_payments_state(_lifecycle_manager),
+                payment_abi=_abi_state(_lifecycle_manager),
             )
     except Exception as exc:
         logger.error(

@@ -199,6 +199,7 @@ def build_mechanism_metadata(
     retractable_transfers_root: Optional[str] = None,
     faucet_amount: int = 0,
     programmable_payments_root: str = "",
+    payment_abi_root: str = "",
 ) -> dict:
     """The `mechanism_specific_metadata` dict bound into the consensus meta hash.
 
@@ -248,6 +249,8 @@ def build_mechanism_metadata(
     # standing payment, allowance, route or payout keeps its previous meta hash.
     if programmable_payments_root:
         mech["programmable_payments_root"] = programmable_payments_root
+    if payment_abi_root:
+        mech["payment_abi_root"] = payment_abi_root
     return mech
 
 
@@ -560,6 +563,11 @@ class ConsensusLifecycleManager:
                 "" if getattr(self, "programmable", None) is None
                 or self.programmable.is_empty()
                 else self.programmable.root().hex()
+            ),
+            payment_abi_root=(
+                "" if getattr(self, "payment_abi", None) is None
+                or self.payment_abi.is_empty()
+                else self.payment_abi.root().hex()
             ),
         )
         return compute_consensus_meta_hash(
